@@ -6,6 +6,21 @@ import java.util.Locale
 import kotlinx.serialization.Serializable
 
 @Serializable
+enum class MotionPhase {
+    UNKNOWN, STATIC, ROUTE, MANUAL, PAUSED, RETURNING, ARRIVED
+}
+
+/** An immutable checkpoint in the device's elapsedRealtime clock, shared across processes. */
+@Serializable
+data class StepAnchor(
+    val elapsedMs: Long,
+    val total: Double,
+    val bootCount: Int,
+    val epoch: Long,
+    val motionStartMs: Long,
+)
+
+@Serializable
 data class SpoofConfig(
     val active: Boolean = false,
     val lat: Double = 0.0,
@@ -31,6 +46,11 @@ data class SpoofConfig(
     val realismLevel: Int = MotionRealism.Level.OFF.id,
     val speedFluctuationPct: Int = 0,
     val enableStepSimulation: Boolean = true,
+    val motionPreset: String = "",
+    val motionPhase: MotionPhase = MotionPhase.UNKNOWN,
+    val motionSessionId: String = "",
+    val motionRevision: Long = 0L,
+    val stepAnchor: StepAnchor? = null,
 ) {
     companion object {
         const val SIM_MODE_STILL = "STILL"
