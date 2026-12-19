@@ -7,6 +7,7 @@ import android.location.Geocoder
 import android.location.Location
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
+import android.provider.Settings
 import android.util.Log
 import io.github.amahteru.locationspoofer.model.SpoofAddress
 import io.github.amahteru.locationspoofer.model.SpoofConfig
@@ -14,6 +15,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.sync.Mutex
@@ -33,10 +35,9 @@ class ConfigManager(
 
     suspend fun saveConfig(config: SpoofConfig): Boolean =
         withContext(Dispatchers.IO) {
-            val positioned =
-                if (config.active) config.copy(address = addressAt(config.lat, config.lng))
-                else config
-            write(withPersistentSettings(positioned))
+            writeMutex.withLock {
+                writeLocked(config.copy(enableStepSimulation = settingsManager.stepSimulationEnabled))
+            }
         }
 
     private val _writeFailures =
@@ -47,29 +48,27 @@ class ConfigManager(
 
     val writeFailures: SharedFlow<Unit> = _writeFailures
 
-    suspend fun patchConfig(mutate: (SpoofConfig) -> SpoofConfig): Boolean =
+    suspend fun patchConfig(mutate: (SpoofConfig) -> SpoofConfig?): Boolean =
         withContext(Dispatchers.IO) {
             writeMutex.withLock {
-                val base = lastConfig ?: return@withLock false
-                writeLocked(withPersistentSettings(mutate(base)))
+                val base = restoreLocked() ?: return@withLock false
+                val next = mutate(base) ?: return@withLock false
+                writeLocked(next)
             }
         }
 
-    @Synchronized
-    fun addressAt(lat: Double, lng: Double): SpoofAddress {
-        refreshGeocodeIfMoved(lat, lng)
-        return cachedAddress
+    fun setStepSimulationEnabled(enabled: Boolean) {
+        settingsManager.stepSimulationEnabled = enabled
+        stepToggles.trySend(lastConfig?.motionSessionId to enabled)
+    }
+
+    suspend fun restoreSession() {
+        withContext(Dispatchers.IO) { writeMutex.withLock { restoreLocked() } }
     }
 
     fun realismParams(): Pair<Int, Int> =
         lastConfig?.takeIf { it.active }?.let { it.realismLevel to it.speedFluctuationPct }
             ?: (settingsManager.realismLevel to settingsManager.speedFluctuationPct)
-
-    private fun withPersistentSettings(config: SpoofConfig): SpoofConfig =
-        config.copy(
-            altitudeVariationM = settingsManager.altitudeVariationM.toDouble(),
-            enableStepSimulation = settingsManager.stepSimulationEnabled,
-        )
 
     private fun geocodeBlocking(
         geocoder: Geocoder,
@@ -145,6 +144,11 @@ class ConfigManager(
         context.getSharedPreferences("framework_config_state", Context.MODE_PRIVATE)
     private val publisher = FrameworkConfigPublisher()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val addressRequests = Channel<SpoofConfig>(Channel.CONFLATED)
+    private val stepToggles = Channel<Pair<String?, Boolean>>(Channel.UNLIMITED)
+    private val bootCount =
+        runCatching { Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1) }
+            .getOrDefault(-1)
 
     @Volatile
     private var lastConfig: SpoofConfig? =
@@ -152,16 +156,41 @@ class ConfigManager(
             runCatching { Json.decodeFromString<SpoofConfig>(it) }.getOrNull()
         }
     @Volatile private var publicationPending = lastConfig != null
+    private var restored = lastConfig == null
 
     fun desiredConfig(): SpoofConfig? = lastConfig
 
     init {
+        // Each edge changes the step epoch. Reading only the latest preference loses off/on pairs.
+        scope.launch {
+            for ((session, enabled) in stepToggles) {
+                writeMutex.withLock {
+                    val current = restoreLocked()?.takeIf { it.active } ?: return@withLock
+                    val value =
+                        if (session == current.motionSessionId) enabled
+                        else settingsManager.stepSimulationEnabled
+                    if (current.enableStepSimulation != value) {
+                        writeLocked(current.copy(enableStepSimulation = value))
+                    }
+                }
+            }
+        }
+        // Reverse geocoding can block for seconds. Never put it on the motion write path.
+        scope.launch {
+            for (snapshot in addressRequests) {
+                refreshGeocodeIfMoved(snapshot.lat, snapshot.lng)
+                if (cachedAddress == snapshot.address) continue
+                writeMutex.withLock {
+                    if (lastConfig === snapshot) writeLocked(snapshot.copy(address = cachedAddress))
+                }
+            }
+        }
         scope.launch {
             XposedModuleStatus.service.collect { service ->
                 if (service != null)
                     writeMutex.withLock {
                         publisher.onReconnect()
-                        lastConfig?.let { publishLocked(it, service) }
+                        restoreLocked()?.let { publishLocked(it, service) }
                     }
             }
         }
@@ -172,7 +201,7 @@ class ConfigManager(
                     writeMutex.withLock {
                         val service = XposedModuleStatus.mService
                         if (publicationPending && service != null)
-                            lastConfig?.let {
+                            restoreLocked()?.let {
                                 publishLocked(it, service, notifyFailure = false)
                             }
                     }
@@ -180,20 +209,55 @@ class ConfigManager(
         }
     }
 
-    private suspend fun write(config: SpoofConfig): Boolean = writeMutex.withLock {
-        writeLocked(config)
+    // Migrate once, before either transport can publish persisted data from a previous boot.
+    private fun restoreLocked(): SpoofConfig? {
+        val current = lastConfig ?: return null
+        if (restored) return current
+        val anchor = current.stepAnchor
+        val joystick = current.active && current.simMode == SpoofConfig.SIM_MODE_JOYSTICK
+        val enabled = settingsManager.stepSimulationEnabled
+        if (
+            anchor == null || anchor.bootCount != bootCount ||
+                anchor.elapsedMs > SystemClock.elapsedRealtime() ||
+                (joystick && current.speedMs != 0.0) || current.enableStepSimulation != enabled
+        ) {
+            // No live joystick input survives an app process restart.
+            return persistLocked(
+                current.copy(
+                    speedMs = if (joystick) 0.0 else current.speedMs,
+                    enableStepSimulation = enabled,
+                )
+            )
+        }
+        restored = true
+        return current
     }
 
     @SuppressLint("UseKtx")
-    private fun writeLocked(config: SpoofConfig): Boolean {
+    private fun persistLocked(requested: SpoofConfig): SpoofConfig? {
+        val config =
+            StepEngine.transition(
+                lastConfig,
+                requested.copy(altitudeVariationM = settingsManager.altitudeVariationM.toDouble()),
+                SystemClock.elapsedRealtime(),
+                System.currentTimeMillis(),
+                bootCount,
+            )
         if (
             !transportPrefs.edit().putString("desired_config", Json.encodeToString(config)).commit()
         ) {
             _writeFailures.tryEmit(Unit)
-            return false
+            return null
         }
+        restored = true
         lastConfig = config
         publicationPending = true
+        if (config.active) addressRequests.trySend(config)
+        return config
+    }
+
+    private fun writeLocked(requested: SpoofConfig): Boolean {
+        val config = persistLocked(requested) ?: return false
         val service = XposedModuleStatus.mService
         if (service == null) {
             Log.w("LocationSpoofer", "Framework disconnected; latest configuration queued")

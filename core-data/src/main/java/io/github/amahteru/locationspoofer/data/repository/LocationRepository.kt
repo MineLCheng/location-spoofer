@@ -7,6 +7,7 @@ import io.github.amahteru.locationspoofer.data.db.SavedRouteDao
 import io.github.amahteru.locationspoofer.data.db.SavedRouteEntity
 import io.github.amahteru.locationspoofer.data.model.RootSetupTestResult
 import io.github.amahteru.locationspoofer.data.model.RoutePoint
+import io.github.amahteru.locationspoofer.model.MotionPhase
 import io.github.amahteru.locationspoofer.model.SignalEnvironment
 import io.github.amahteru.locationspoofer.model.SpoofConfig
 import io.github.amahteru.locationspoofer.utils.ConfigManager
@@ -39,6 +40,7 @@ class LocationRepository(
     suspend fun forceStopApps(packages: List<String>) = rootManager.forceStopApps(packages)
 
     suspend fun recoverAfterBoot(context: Context): Boolean {
+        configManager.restoreSession()
         val hasRoot = rootManager.checkRootAccess()
 
         val active = activeConfig()
@@ -55,7 +57,16 @@ class LocationRepository(
 
     suspend fun startSpoofing(context: Context, config: SpoofConfig): Boolean {
         rootManager.clearMockLocationApp()
-        save(config, settingsManager.realismLevel to settingsManager.speedFluctuationPct)
+        val phase =
+            when {
+                config.motionPhase != MotionPhase.UNKNOWN -> config.motionPhase
+                config.isRouteMode -> MotionPhase.ROUTE
+                else -> MotionPhase.STATIC
+            }
+        save(
+            config.copy(motionPhase = phase),
+            settingsManager.realismLevel to settingsManager.speedFluctuationPct,
+        )
 
         return try {
             spoofingServiceController.startForeground(context, config.lat, config.lng)
@@ -98,6 +109,8 @@ class LocationRepository(
     fun setFloatingJoystickVisible(context: Context, visible: Boolean) =
         spoofingServiceController.setFloatingJoystickVisible(context, visible)
 
+    fun setStepSimulationEnabled(enabled: Boolean) = configManager.setStepSimulationEnabled(enabled)
+
     suspend fun patchConfig(mutate: (SpoofConfig) -> SpoofConfig): Boolean =
         configManager.patchConfig(mutate)
 
@@ -121,6 +134,7 @@ class LocationRepository(
     }
 
     suspend fun moveStatic(
+        sessionId: String,
         lat: Double,
         lng: Double,
         mockWifi: Boolean,
@@ -129,20 +143,28 @@ class LocationRepository(
         enableJitter: Boolean,
         environment: SignalEnvironment? = null,
     ) {
-        val session = activeConfig()
-        save(
-            SpoofConfig(
+        configManager.patchConfig { session ->
+            if (!session.active || session.motionSessionId != sessionId) return@patchConfig null
+            session.copy(
                 lat = lat,
                 lng = lng,
-                startTimestamp = session?.startTimestamp ?: System.currentTimeMillis(),
-                environment = environment ?: session?.environment ?: SignalEnvironment(),
+                motionPhase = MotionPhase.STATIC,
+                motionPreset = "",
+                simMode = SpoofConfig.SIM_MODE_STILL,
+                simBearing = 0.0,
+                speedMs = 0.0,
+                isRouteMode = false,
+                routePoints = emptyList(),
+                routeDistanceOffset = 0.0,
+                stopAtDestination = false,
+                useRealRoute = false,
+                environment = environment ?: session.environment,
                 mockWifi = mockWifi,
                 mockCell = mockCell,
                 mockBluetooth = mockBluetooth,
                 enableJitter = enableJitter,
-            ),
-            configManager.realismParams(),
-        )
+            )
+        }
     }
 
     private suspend fun save(config: SpoofConfig, realism: Pair<Int, Int>) =

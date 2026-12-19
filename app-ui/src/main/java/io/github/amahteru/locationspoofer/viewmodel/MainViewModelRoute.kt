@@ -7,6 +7,7 @@ import io.github.amahteru.locationspoofer.data.db.displayName
 import io.github.amahteru.locationspoofer.data.model.*
 import io.github.amahteru.locationspoofer.data.motion.MotionController
 import io.github.amahteru.locationspoofer.data.repository.ActiveRoute
+import io.github.amahteru.locationspoofer.model.MotionPhase
 import io.github.amahteru.locationspoofer.model.SpoofConfig
 import io.github.amahteru.locationspoofer.ui.R
 import io.github.amahteru.locationspoofer.ui.components.AppSnackbar
@@ -129,6 +130,7 @@ internal fun MainViewModel.confirmMapPoint(lat: Double, lng: Double, isDragging:
     evaluateMockCapabilities()
     val state = mutableUiState.value
     if (state.isSpoofingActive) {
+        val sessionId = locationRepository.activeConfig()?.motionSessionId ?: return
         viewModelScope.launch {
             val fetched =
                 !isDragging && fetchMissingEnvironment(lat, lng, state.mockWifi, state.mockCell)
@@ -138,7 +140,10 @@ internal fun MainViewModel.confirmMapPoint(lat: Double, lng: Double, isDragging:
                 fetched,
             )
             val updatedState = mutableUiState.value
+            if (locationRepository.activeConfig()?.motionSessionId != sessionId) return@launch
+            motionController.onStaticStarted(lat, lng)
             locationRepository.moveStatic(
+                sessionId = sessionId,
                 lat = lat,
                 lng = lng,
                 mockWifi = updatedState.simulatedWifi,
@@ -147,7 +152,6 @@ internal fun MainViewModel.confirmMapPoint(lat: Double, lng: Double, isDragging:
                 enableJitter = updatedState.enableJitter,
                 environment = updatedState.collectedEnvironment,
             )
-            motionController.onStaticStarted(lat, lng)
         }
     }
 }
@@ -313,7 +317,9 @@ private fun MainViewModel.startSimulationWithPoints(
                         lng = startPoint.lng,
                         simMode =
                             if (isLoop) state.routeSimMode.name else SpoofConfig.SIM_MODE_STILL,
-                        speedMs = speed,
+                        motionPhase = if (isLoop) MotionPhase.ROUTE else MotionPhase.MANUAL,
+                        motionPreset = state.routeSimMode.name,
+                        speedMs = if (isLoop) speed else 0.0,
                         startTimestamp = now,
                         isRouteMode = isLoop,
                         routePoints = pointsToRun.map { CoordinateUtils.LatLng(it.lat, it.lng) },
@@ -411,6 +417,7 @@ internal fun MainViewModel.replanRouteFromCurrentPosition() {
 }
 
 private fun MainViewModel.switchRouteToStatic(nextStage: RoutePlanStage, keepStartPoint: Boolean) {
+    val sessionId = locationRepository.activeConfig()?.motionSessionId ?: return
     val lat = mutableUiState.value.latitudeInput.toDoubleOrNull() ?: return
     val lng = mutableUiState.value.longitudeInput.toDoubleOrNull() ?: return
     motionController.onStaticStarted(lat, lng)
@@ -425,6 +432,7 @@ private fun MainViewModel.switchRouteToStatic(nextStage: RoutePlanStage, keepSta
     viewModelScope.launch {
         val state = mutableUiState.value
         locationRepository.moveStatic(
+            sessionId = sessionId,
             lat = lat,
             lng = lng,
             mockWifi = state.simulatedWifi,

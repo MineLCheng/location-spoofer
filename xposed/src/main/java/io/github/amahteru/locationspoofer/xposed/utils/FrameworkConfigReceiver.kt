@@ -69,9 +69,7 @@ internal class FrameworkConfigReceiver(
 
     private fun deliver(snapshot: FrameworkConfigSnapshot, requireNewer: Boolean) {
         if (closed) return
-        val current = applied
-        if (current != null && snapshot.id == current.id) return
-        if (requireNewer && current != null && snapshot.publishedAt <= current.publishedAt) return
+        if (!snapshot.supersedes(applied, requireNewer)) return
         onConfig(snapshot)
         applied = snapshot
     }

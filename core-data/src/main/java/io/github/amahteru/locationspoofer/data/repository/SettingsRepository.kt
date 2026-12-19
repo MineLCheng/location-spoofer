@@ -128,11 +128,8 @@ class SettingsRepository(private val settingsManager: SettingsManager) {
             settingsManager.speedFluctuationPct = value
         }
 
-    var stepSimulationEnabled: Boolean
+    val stepSimulationEnabled: Boolean
         get() = settingsManager.stepSimulationEnabled
-        set(value) {
-            settingsManager.stepSimulationEnabled = value
-        }
 
     var keepLastMapPosition: Boolean
         get() = settingsManager.keepLastMapPosition

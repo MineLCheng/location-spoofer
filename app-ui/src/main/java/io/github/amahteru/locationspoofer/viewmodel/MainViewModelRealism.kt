@@ -1,9 +1,7 @@
 package io.github.amahteru.locationspoofer.viewmodel
 
-import androidx.lifecycle.viewModelScope
 import io.github.amahteru.locationspoofer.utils.MotionRealism
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.launch
 
 internal fun MainViewModel.setRealismLevel(levelId: Int) {
     settingsRepository.realismLevel = levelId
@@ -17,11 +15,8 @@ internal fun MainViewModel.setSpeedFluctuationPct(pct: Int) {
 }
 
 internal fun MainViewModel.setStepSimulationEnabled(enabled: Boolean) {
-    settingsRepository.stepSimulationEnabled = enabled
+    locationRepository.setStepSimulationEnabled(enabled)
     mutableUiState.update { it.copy(stepSimulationEnabled = enabled) }
-    if (mutableUiState.value.isSpoofingActive) {
-        viewModelScope.launch { locationRepository.patchConfig { it } }
-    }
 }
 
 internal fun MainViewModel.setKeepLastMapPosition(enabled: Boolean) {

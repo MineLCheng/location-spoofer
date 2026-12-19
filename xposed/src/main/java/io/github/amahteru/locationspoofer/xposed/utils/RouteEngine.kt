@@ -1,11 +1,13 @@
 package io.github.amahteru.locationspoofer.xposed.utils
 
+import android.os.SystemClock
 import io.github.amahteru.locationspoofer.model.SpoofConfig
 import io.github.amahteru.locationspoofer.utils.AltitudeModel
 import io.github.amahteru.locationspoofer.utils.CoordinateUtils.LatLng
 import io.github.amahteru.locationspoofer.utils.GeoMath
 import io.github.amahteru.locationspoofer.utils.MotionRealism
 import io.github.amahteru.locationspoofer.utils.RoutePath
+import io.github.amahteru.locationspoofer.utils.StepGate
 
 data class SpoofedMotion(
     val lat: Double,
@@ -15,7 +17,12 @@ data class SpoofedMotion(
 )
 
 object RouteEngine {
-    private const val JOYSTICK_MAX_EXTRAPOLATION_MS = 3000L
+    private fun elapsed(config: SpoofConfig, wallMs: Long): Long {
+        val anchor = config.stepAnchor
+        return if (anchor != null && SystemClock.elapsedRealtime() >= anchor.elapsedMs)
+            SystemClock.elapsedRealtime() - anchor.motionStartMs
+        else (wallMs - config.startTimestamp).coerceAtLeast(0L)
+    }
 
     @Volatile private var cachedPath: RoutePath? = null
 
@@ -33,9 +40,11 @@ object RouteEngine {
         val startTime = config.startTimestamp
         if (speed <= 0.0 || startTime <= 0L) return SpoofedMotion(base.lat, base.lng, bearing, 0f)
 
-        val elapsedSec = (now - startTime).coerceIn(0L, JOYSTICK_MAX_EXTRAPOLATION_MS) / 1000.0
+        val age = elapsed(config, now)
+        val elapsedSec = age.coerceAtMost(StepGate.JOYSTICK_TIMEOUT_MS) / 1000.0
         val pos = GeoMath.destination(base, bearing.toDouble(), speed * elapsedSec)
-        return SpoofedMotion(pos.lat, pos.lng, bearing, speed.toFloat())
+        val current = if (age >= StepGate.JOYSTICK_TIMEOUT_MS) 0f else speed.toFloat()
+        return SpoofedMotion(pos.lat, pos.lng, bearing, current)
     }
 
     fun calculateCurrentPosition(
@@ -56,10 +65,10 @@ object RouteEngine {
         val path = routePath(routeArray)
         if (!path.isValid) return SpoofedMotion(base.lat, base.lng, baseBearing, 0f)
 
-        val speed = config.speedMs.coerceAtLeast(0.1)
+        val speed = config.speedMs.coerceAtLeast(0.0)
         val rawStartTime = config.startTimestamp
         val startTime = if (rawStartTime > 0L) rawStartTime else now
-        val elapsedSec = (now - startTime).coerceAtLeast(0L) / 1000.0
+        val elapsedSec = if (rawStartTime > 0L) elapsed(config, now) / 1000.0 else 0.0
         val realism = realismSession(config, startTime)
         val offset = config.routeDistanceOffset.coerceAtLeast(0.0)
         val traveled = offset + realism.distance(speed, elapsedSec)

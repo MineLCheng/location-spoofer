@@ -74,7 +74,7 @@ class SpoofingControlReceiver : BroadcastReceiver(), KoinComponent {
     }
 
     private suspend fun handleStop(context: Context) {
-        locationRepository.stopSpoofing(context)
         motionController.onStopped()
+        locationRepository.stopSpoofing(context)
     }
 }

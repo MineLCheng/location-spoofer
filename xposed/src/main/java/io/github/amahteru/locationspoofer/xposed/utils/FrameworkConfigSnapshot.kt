@@ -11,6 +11,16 @@ internal data class FrameworkConfigSnapshot(
     val publishedAt: Long,
     val id: String,
 ) {
+    // Preferences and the head file may arrive in either order. A retry gets a new
+    // envelope id, but its already-settled motion checkpoint is unchanged.
+    fun supersedes(current: FrameworkConfigSnapshot?, requireNewer: Boolean): Boolean {
+        if (current == null) return true
+        if (id == current.id) return false
+        if (config.motionRevision > 0 || current.config.motionRevision > 0)
+            return config.motionRevision > current.config.motionRevision
+        return !requireNewer || publishedAt > current.publishedAt
+    }
+
     companion object {
         fun decode(text: String, readFile: (String) -> String): FrameworkConfigSnapshot {
             val envelope = Json.decodeFromString<ConfigEnvelope>(text)
