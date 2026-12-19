@@ -70,6 +70,12 @@ object StepEngine {
         val anchor = previous?.stepAnchor
         val sameBoot = anchor != null && anchor.bootCount == bootCount && anchor.elapsedMs <= nowMs
         val total = if (sameBoot) snapshot(requireNotNull(previous), nowMs).total else 0.0
+        // A config patch during a pause must not move the last footfall into the pause.
+        val lastStepMs = when {
+            !sameBoot -> nowMs
+            total.toLong() == anchor.total.toLong() -> anchor.lastStepMs
+            else -> timeOfStep(previous, total.toLong(), nowMs)
+        }
         val revision = (previous?.motionRevision ?: 0L) + 1L
         val sessionId = when {
             !requested.active -> ""
@@ -94,7 +100,7 @@ object StepEngine {
             motionRevision = revision,
             stepAnchor = StepAnchor(
                 nowMs, if (sameSession && requested.active) total else floor(total),
-                bootCount, epoch, motionStart
+                bootCount, epoch, motionStart, lastStepMs
             ),
         )
     }

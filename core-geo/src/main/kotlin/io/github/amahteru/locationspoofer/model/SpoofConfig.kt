@@ -18,6 +18,7 @@ data class StepAnchor(
     val bootCount: Int,
     val epoch: Long,
     val motionStartMs: Long,
+    val lastStepMs: Long = elapsedMs,
 )
 
 @Serializable

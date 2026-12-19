@@ -81,6 +81,7 @@ class LocationHooker : XposedModule() {
         param.setSavedInstanceState(
             hashMapOf<String, Any>(
                 "host" to HotReloadHost(currentPackageName, loader).save(),
+                "bootCount" to bootCount,
                 "callbacks" to
                     arrayOf(
                         capturedLocationListeners.toTypedArray(),
@@ -114,6 +115,7 @@ class LocationHooker : XposedModule() {
             install = { host ->
                 currentPackageName = host.packageName
                 currentClassLoader = host.classLoader
+                bootCount = state?.get("bootCount") as? Int ?: -1
                 startFrameworkConfigReceiver()
                 handleLoadPackage(host.packageName, host.classLoader, deferWorker = true)
                 val callbacks = state?.get("callbacks") as? Array<*>
@@ -303,7 +305,7 @@ class LocationHooker : XposedModule() {
     private var configVersion = 0L
     internal val mainHandler by lazy { runCatching { Handler(Looper.getMainLooper()) }.getOrNull() }
 
-    private var bootCount = -1
+    @Volatile private var bootCount = -1
 
     private fun checkBoot(app: Application) {
         val boot = runCatching {

@@ -200,7 +200,12 @@ object SensorStepHooker {
     fun onConfigChanged(config: SpoofConfig) = synchronized(lock) {
         active = config.takeIf { it.active && it.enableStepSimulation && it.stepAnchor != null }
         val frame = active?.let { StepEngine.snapshot(it, SystemClock.elapsedRealtime()) }
-        subscriptions.snapshot().forEach { it.refresh(active, frame) }
+        subscriptions.snapshot().forEach {
+            // A reader may miss a short pause and observe two moving checkpoints.
+            // Retire the old projection but keep every already acknowledged step.
+            it.delivery.invalidate()
+            it.refresh(active, frame)
+        }
     }
 
     /** Return a worker delay. The 40 ms sample period belongs only to continuous sensors. */
@@ -243,7 +248,7 @@ object SensorStepHooker {
             if (entry.step) {
                 val anchor = requireNotNull(config.stepAnchor)
                 val batch = cursor.batch(
-                    entry.counter, frame.count, now, anchor.total.toLong(), anchor.elapsedMs
+                    entry.counter, frame.count, now, anchor.total.toLong(), anchor.lastStepMs
                 ) { StepEngine.timeOfStep(config, it, now) }
                 post(entry, token, batch, null, now)
             } else {
