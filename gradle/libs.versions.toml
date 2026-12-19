@@ -1,4 +1,5 @@
 [versions]
+junit = "4.13.2"
 agp = "9.5.3"
 kotlin = "2.4.21"
 coreKtx = "1.19.1"
@@ -22,6 +23,7 @@ ksp = "2.3.12"
 aboutLibraries = "15.3.0"
 
 [libraries]
+junit = { module = "junit:junit", version.ref = "junit" }
 okhttp = { group = "com.squareup.okhttp3", name = "okhttp", version.ref = "okhttp" }
 amap-map = { module = "com.amap.api:3dmap", version.ref = "amap" }
 amap-search = { module = "com.amap.api:search", version.ref = "amapSearch" }

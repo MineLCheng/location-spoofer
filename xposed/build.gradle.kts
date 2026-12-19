@@ -28,4 +28,5 @@ dependencies {
     implementation(project(":core-geo"))
     compileOnly(libs.xposed.api)
     compileOnly(libs.androidx.annotation)
+    testImplementation(libs.junit)
 }
