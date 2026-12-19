@@ -60,7 +60,6 @@ class SpoofingService : Service(), KoinComponent {
     private fun restoreAfterRestart() {
         val config = locationRepository.activeConfig() ?: return stopSelf()
         startSpoofing(config.lat, config.lng)
-        motionController.syncIfIdle(config)
     }
 
     private fun startSpoofing(lat: Double, lng: Double) {
@@ -77,6 +76,11 @@ class SpoofingService : Service(), KoinComponent {
         }
         acquireWakeLock()
         isRunning = true
+
+        // A sticky or boot restart can happen before the UI has migrated the saved anchor.
+        scope.launch(Dispatchers.Default) {
+            motionController.syncIfIdle(locationRepository.restoreActiveConfig())
+        }
 
         notificationJob?.cancel()
         notificationJob = scope.launch {

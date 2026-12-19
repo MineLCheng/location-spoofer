@@ -2,11 +2,13 @@ package io.github.amahteru.locationspoofer.data.repository
 
 import android.app.ForegroundServiceStartNotAllowedException
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 import io.github.amahteru.locationspoofer.data.db.SavedRouteDao
 import io.github.amahteru.locationspoofer.data.db.SavedRouteEntity
 import io.github.amahteru.locationspoofer.data.model.RootSetupTestResult
 import io.github.amahteru.locationspoofer.data.model.RoutePoint
+import io.github.amahteru.locationspoofer.data.motion.savedPreset
 import io.github.amahteru.locationspoofer.model.MotionPhase
 import io.github.amahteru.locationspoofer.model.SignalEnvironment
 import io.github.amahteru.locationspoofer.model.SpoofConfig
@@ -24,7 +26,26 @@ data class ActiveRoute(
     val distanceOffset: Double,
     val stopAtDestination: Boolean,
     val useRealRoute: Boolean,
+    val manualStart: Boolean,
 )
+
+internal fun SpoofConfig.toActiveRoute(): ActiveRoute? {
+    if (!active || routePoints.size < 2) return null
+    if (!isRouteMode && motionPhase != MotionPhase.MANUAL &&
+        motionPhase != MotionPhase.PAUSED && motionPhase != MotionPhase.RETURNING
+    ) return null
+    val preset = savedPreset()
+    return ActiveRoute(
+        points = routePoints.map { RoutePoint(it.lat, it.lng) },
+        simMode = if (isRouteMode) simMode else preset.name,
+        speedMs = if (isRouteMode) speedMs else preset.speedMs,
+        startTimestamp = startTimestamp,
+        distanceOffset = routeDistanceOffset,
+        stopAtDestination = stopAtDestination,
+        useRealRoute = useRealRoute,
+        manualStart = motionPhase == MotionPhase.MANUAL,
+    )
+}
 
 class LocationRepository(
     private val configManager: ConfigManager,
@@ -55,6 +76,11 @@ class LocationRepository(
 
     fun activeConfig(): SpoofConfig? = configManager.desiredConfig()?.takeIf { it.active }
 
+    suspend fun restoreActiveConfig(): SpoofConfig? {
+        configManager.restoreSession()
+        return activeConfig()
+    }
+
     suspend fun startSpoofing(context: Context, config: SpoofConfig): Boolean {
         rootManager.clearMockLocationApp()
         val phase =
@@ -78,21 +104,7 @@ class LocationRepository(
         }
     }
 
-    fun activeRoute(): ActiveRoute? {
-        val config = configManager.desiredConfig() ?: return null
-        if (!config.active || !config.isRouteMode) return null
-        val points = config.routePoints.map { RoutePoint(it.lat, it.lng) }
-        if (points.size < 2) return null
-        return ActiveRoute(
-            points = points,
-            simMode = config.simMode,
-            speedMs = config.speedMs,
-            startTimestamp = config.startTimestamp,
-            distanceOffset = config.routeDistanceOffset,
-            stopAtDestination = config.stopAtDestination,
-            useRealRoute = config.useRealRoute,
-        )
-    }
+    fun activeRoute(): ActiveRoute? = activeConfig()?.toActiveRoute()
 
     suspend fun stopSpoofing(context: Context) {
         configManager.saveConfig(SpoofConfig())
@@ -143,13 +155,14 @@ class LocationRepository(
         enableJitter: Boolean,
         environment: SignalEnvironment? = null,
     ) {
-        configManager.patchConfig { session ->
-            if (!session.active || session.motionSessionId != sessionId) return@patchConfig null
+        configManager.patchMotion(SystemClock.elapsedRealtime()) { session ->
+            if (!session.active || session.motionSessionId != sessionId) return@patchMotion null
             session.copy(
                 lat = lat,
                 lng = lng,
                 motionPhase = MotionPhase.STATIC,
                 motionPreset = "",
+                motionPresetSpeedMs = 0.0,
                 simMode = SpoofConfig.SIM_MODE_STILL,
                 simBearing = 0.0,
                 speedMs = 0.0,

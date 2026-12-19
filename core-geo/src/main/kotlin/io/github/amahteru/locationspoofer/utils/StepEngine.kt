@@ -33,17 +33,17 @@ object StepGate {
     fun eligible(config: SpoofConfig): Boolean {
         if (!config.active || !config.enableStepSimulation || config.startTimestamp <= 0L) return false
         if (CadenceModel.stepsPerMinute(config.speedMs) == 0.0) return false
-        when (config.motionPreset.ifBlank { config.simMode }) {
-            "WALKING", "RUNNING", "CUSTOM" -> Unit
-            else -> return false
-        }
+        if (!onFoot(config.motionPreset.ifBlank { config.simMode })) return false
         return when (phase(config)) {
-            MotionPhase.ROUTE -> config.isRouteMode && config.routePoints.size >= 2
+            // A stale walking preset must not override a non-pedestrian route mode.
+            MotionPhase.ROUTE -> config.isRouteMode && onFoot(config.simMode) && config.routePoints.size >= 2
             MotionPhase.MANUAL ->
                 !config.isRouteMode && config.simMode == SpoofConfig.SIM_MODE_JOYSTICK
             else -> false
         }
     }
+
+    private fun onFoot(mode: String) = mode == "WALKING" || mode == "RUNNING" || mode == "CUSTOM"
 }
 
 data class StepSnapshot(
@@ -60,22 +60,21 @@ data class StepSnapshot(
  * published segment, so sampling, late registration and config retries cannot add steps.
  */
 object StepEngine {
+    // More than two minutes even at the maximum allowed cadence with noise.
+    private const val HISTORY_STEPS = 512
+
     fun transition(
         previous: SpoofConfig?,
         requested: SpoofConfig,
         nowMs: Long,
         wallMs: Long,
         bootCount: Int,
+        effectiveMs: Long? = null,
     ): SpoofConfig {
         val anchor = previous?.stepAnchor
-        val sameBoot = anchor != null && anchor.bootCount == bootCount && anchor.elapsedMs <= nowMs
-        val total = if (sameBoot) snapshot(requireNotNull(previous), nowMs).total else 0.0
-        // A config patch during a pause must not move the last footfall into the pause.
-        val lastStepMs = when {
-            !sameBoot -> nowMs
-            total.toLong() == anchor.total.toLong() -> anchor.lastStepMs
-            else -> timeOfStep(previous, total.toLong(), nowMs)
-        }
+        val sameBoot = anchor != null && anchor.bootCount == bootCount &&
+            anchor.publishedElapsedMs in anchor.elapsedMs..nowMs
+        val lineage = anchor?.lineage?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
         val revision = (previous?.motionRevision ?: 0L) + 1L
         val sessionId = when {
             !requested.active -> ""
@@ -86,23 +85,73 @@ object StepEngine {
         val sameSession = sameBoot && previous.motionSessionId == sessionId
         val sameSegment = sameSession && previous.startTimestamp == requested.startTimestamp &&
             previous.isRouteMode == requested.isRouteMode && previous.simMode == requested.simMode
-        val motionStart = if (sameSegment) {
-            requireNotNull(anchor).motionStartMs
-        } else {
+        val sameEpoch = sameSession && previous.enableStepSimulation == requested.enableStepSimulation
+        // An unrelated patch (e.g. an address lookup) may win the write lock before a
+        // pending pause. Advancing the motion anchor here would erase that pause boundary.
+        if (sameSegment && sameEpoch && effectiveMs == null && sameMotion(previous, requested)) {
+            return requested.copy(
+                motionSessionId = sessionId,
+                motionRevision = revision,
+                stepAnchor = anchor.copy(lineage = lineage, publishedElapsedMs = nowMs),
+            )
+        }
+
+        // A delayed write ends the old segment at the input edge. The new segment starts
+        // there too, so projecting to now includes any movement while the writer waited.
+        val boundary = (effectiveMs ?: nowMs).coerceIn(if (sameBoot) anchor.elapsedMs else 0L, nowMs)
+        val total = if (sameBoot) snapshot(previous, boundary).total else 0.0
+        val times = if (sameEpoch) settledSteps(previous, total.toLong(), boundary) else emptyList()
+        val lastStepMs = when {
+            !sameBoot -> boundary
+            total.toLong() == anchor.total.toLong() -> anchor.lastStepMs
+            times.isNotEmpty() -> times.last()
+            else -> timeOfStep(previous, total.toLong(), boundary)
+        }
+        val motionStart = when {
+            // A joystick refresh can repeat the wall timestamp after a clock change.
+            // A step-only toggle changes epoch and must not extend the joystick timeout.
+            effectiveMs != null && sameEpoch -> boundary
+            sameSegment -> anchor.motionStartMs
+            effectiveMs != null -> boundary
             // Convert the wall timestamp only on entering a segment. Never rebase for
             // unrelated patches (e.g. radio data or a step toggle after a clock change).
-            nowMs - (wallMs - requested.startTimestamp.coerceAtLeast(0L)).coerceAtLeast(0L)
+            else -> nowMs - (wallMs - requested.startTimestamp.coerceAtLeast(0L)).coerceAtLeast(0L)
         }
-        val epoch = if (sameSession && previous.enableStepSimulation == requested.enableStepSimulation)
-            requireNotNull(anchor).epoch else revision
         return requested.copy(
             motionSessionId = sessionId,
             motionRevision = revision,
             stepAnchor = StepAnchor(
-                nowMs, if (sameSession && requested.active) total else floor(total),
-                bootCount, epoch, motionStart, lastStepMs
+                elapsedMs = boundary,
+                total = if (sameSession && requested.active) total else floor(total),
+                bootCount = bootCount,
+                epoch = if (sameEpoch) anchor.epoch else revision,
+                motionStartMs = motionStart,
+                lastStepMs = lastStepMs,
+                recentStepTimesMs = times,
+                lineage = lineage,
+                publishedElapsedMs = nowMs,
             ),
         )
+    }
+
+    private fun sameMotion(a: SpoofConfig, b: SpoofConfig): Boolean =
+        a.active == b.active && a.motionPhase == b.motionPhase && a.motionPreset == b.motionPreset &&
+            a.speedMs == b.speedMs && a.realismLevel == b.realismLevel &&
+            a.speedFluctuationPct == b.speedFluctuationPct &&
+            a.routeDistanceOffset == b.routeDistanceOffset && a.stopAtDestination == b.stopAtDestination &&
+            a.routePoints == b.routePoints
+
+    private fun settledSteps(config: SpoofConfig, count: Long, boundary: Long): List<Long> {
+        val anchor = requireNotNull(config.stepAnchor)
+        val previousCount = anchor.total.toLong()
+        val added = (count - previousCount).coerceIn(0L, HISTORY_STEPS.toLong()).toInt()
+        if (added == 0) return anchor.recentStepTimesMs
+        val saved = anchor.recentStepTimesMs
+        val keep = minOf(saved.size, HISTORY_STEPS - added)
+        return buildList(keep + added) {
+            for (i in saved.size - keep until saved.size) add(saved[i])
+            for (step in count - added + 1..count) add(timeOfStep(config, step, boundary))
+        }
     }
 
     // Cache only immutable inputs. Duplicate construction during a race has no side effects.
@@ -112,10 +161,28 @@ object StepEngine {
 
     fun snapshot(config: SpoofConfig, nowMs: Long): StepSnapshot = segment(config).at(nowMs)
 
-    /** First millisecond at which the integer changed, capped by the caller's time horizon. */
+    /** Count at the dispatch cutoff, even when a newer checkpoint is already active. */
+    fun countAt(config: SpoofConfig, cutoffMs: Long): Long {
+        val anchor = config.stepAnchor ?: return 0L
+        if (cutoffMs >= anchor.elapsedMs) return snapshot(config, cutoffMs).count
+        val times = anchor.recentStepTimesMs
+        val index = times.binarySearch(cutoffMs)
+        val passed = if (index < 0) index.inv() else index + 1
+        return (anchor.total.toLong() - times.size + passed).coerceAtLeast(0L)
+    }
+
+    /** First crossing millisecond, capped by nowMs. Zero means settled history expired. */
     fun timeOfStep(config: SpoofConfig, step: Long, nowMs: Long): Long {
+        val anchor = config.stepAnchor ?: return nowMs
+        val settled = anchor.total.toLong()
+        if (step <= settled) {
+            val times = anchor.recentStepTimesMs
+            val offset = settled - step
+            if (offset !in 0L until times.size.toLong()) return 0L
+            return times[times.lastIndex - offset.toInt()].coerceAtMost(nowMs)
+        }
         val segment = segment(config)
-        var lo = config.stepAnchor?.elapsedMs ?: nowMs
+        var lo = anchor.elapsedMs
         var hi = nowMs
         if (lo >= hi || segment.at(hi).count < step) return hi
         while (lo < hi) {
@@ -178,18 +245,40 @@ object StepEngine {
 
         // Only exceptionally slow routes can cross the threshold due to speed noise.
         // Integrate active portions on a fixed grid, independent of the consumer's poll rate.
-        // Retain one prefix per minute. Looking up a past crossing must not re-integrate
-        // the full route after the dispatcher has already sampled a later time.
+        // Retain one prefix per minute and cache seconds for the last 64 queried minutes.
+        // Settling hundreds of crossings by binary search then integrates at most one
+        // fractional second per lookup once the prefixes are available.
         private val minutes by lazy { arrayListOf(0.0) }
+        private class Minute {
+            val seconds = DoubleArray(61)
+            var filled = 0
+        }
+        private val recentMinutes by lazy { LinkedHashMap<Int, Minute>(64, 0.75f, true) }
 
         @Synchronized
         private fun gatedSteps(to: Double): Double {
             val minute = ((to - start) / 60.0).toInt()
             while (minutes.size <= minute) {
-                val a = start + minutes.lastIndex * 60.0
-                minutes.add(minutes.last() + integrate(a, a + 60.0))
+                minutes.add(minutes.last() + partialMinute(minutes.lastIndex, 60.0))
             }
-            return minutes[minute] + integrate(start + minute * 60.0, to)
+            val elapsed = (to - (start + minute * 60.0)).coerceIn(0.0, 60.0)
+            return minutes[minute] + partialMinute(minute, elapsed)
+        }
+
+        private fun partialMinute(index: Int, elapsed: Double): Double {
+            val base = start + index * 60.0
+            val second = elapsed.toInt()
+            if (second == 0) return integrate(base, base + elapsed)
+            val minute = recentMinutes.getOrPut(index) {
+                if (recentMinutes.size >= 64) recentMinutes.remove(recentMinutes.keys.first())
+                Minute()
+            }
+            while (minute.filled < second) {
+                val i = minute.filled
+                minute.seconds[i + 1] = minute.seconds[i] + integrate(base + i, base + i + 1)
+                minute.filled++
+            }
+            return minute.seconds[second] + integrate(base + second, base + elapsed)
         }
 
         private fun integrate(from: Double, to: Double): Double {

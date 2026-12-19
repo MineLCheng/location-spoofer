@@ -98,7 +98,6 @@ class LocationHooker : XposedModule() {
         nmeaListenerProxies.clear()
         bleScanTimers.values.forEach { it.cancel() }
         bleScanTimers.clear()
-        SensorStepHooker.clearReloadState()
         capturedLocationListeners.clear()
         capturedAMapListeners.clear()
         capturedBaiduListeners.clear()
@@ -111,12 +110,16 @@ class LocationHooker : XposedModule() {
         val state = param.savedInstanceState as? Map<*, *>
         reinstallAfterHotReload(
             state = state?.get("host"),
-            removeOldHooks = { super.onHotReloaded(param) },
+            removeOldHooks = {
+                bootCount = state?.get("bootCount") as? Int ?: -1
+                startFrameworkConfigReceiver()
+                val oldHooks = param.oldHookHandles
+                val replaced = SensorStepHooker.transferHooks(state?.get("sensor"), oldHooks)
+                oldHooks.filterNot { it in replaced }.forEach { it.unhook() }
+            },
             install = { host ->
                 currentPackageName = host.packageName
                 currentClassLoader = host.classLoader
-                bootCount = state?.get("bootCount") as? Int ?: -1
-                startFrameworkConfigReceiver()
                 handleLoadPackage(host.packageName, host.classLoader, deferWorker = true)
                 val callbacks = state?.get("callbacks") as? Array<*>
                 val lists =
@@ -132,7 +135,6 @@ class LocationHooker : XposedModule() {
                         list.addAll(it)
                     }
                 }
-                SensorStepHooker.restoreReloadState(state?.get("sensor"))
                 startConfigWorker()
                 (callbacks?.getOrNull(5) as? Array<*>)?.filterNotNull()?.forEach { callback ->
                     if (

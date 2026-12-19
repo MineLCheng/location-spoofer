@@ -27,10 +27,9 @@ class SensorSubscriptionsTest {
             val detectors = mutableListOf(first, first)
             val received = intArrayOf(0, 0)
             fun poll(ms: Long) {
-                val anchor = requireNotNull(c.stepAnchor)
                 val frame = StepEngine.snapshot(c, ms)
                 fun read(cursor: StepCursor, counter: Boolean) = cursor.batch(
-                    counter, frame.count, ms, anchor.total.toLong(), anchor.lastStepMs
+                    counter, frame.count, ms
                 ) { StepEngine.timeOfStep(c, it, ms) }
                 counter = read(counter, true).lastOrNull() ?: counter
                 for (i in detectors.indices) {
@@ -75,9 +74,8 @@ class SensorSubscriptionsTest {
         state.invalidate()
         state.refresh(resumed.motionSessionId, anchor.epoch, 14, 37_000, true)
         assertFalse(state.acknowledge(obsolete, null))
-        val batch = requireNotNull(state.cursor).batch(
-            false, 14, 37_000, anchor.total.toLong(), anchor.lastStepMs
-        ) { error("settled step") }
+        val batch = StepWindow(resumed, StepEngine.snapshot(resumed, 37_000))
+            .batch(requireNotNull(state.cursor), false)
         assertEquals(listOf(5_280L, 5_760L, 6_240L, 6_720L), batch.map { it.timeMs })
     }
 
@@ -106,7 +104,7 @@ class SensorSubscriptionsTest {
                     assertTrue(state.suppressCallback(step = true, synthetic = false))
                     assertFalse(state.suppressCallback(step = true, synthetic = true))
                     val batch = requireNotNull(state.cursor).batch(
-                        state === counter, frame.count, ms, 0, 0
+                        state === counter, frame.count, ms
                     ) { StepEngine.timeOfStep(config, it, ms) }
                     val token = requireNotNull(state.reserve())
                     for (step in batch) {
@@ -166,7 +164,7 @@ class SensorSubscriptionsTest {
     @Test
     fun delayedInitialCounterAndDetectorUseRegistrationTimeAndNeverReplayHistory() {
         val cursor = StepCursor("a", 3L, count = 100, timeMs = 50_000)
-        fun StepCursor.read(counter: Boolean) = batch(counter, 103, 51_600, 0, 0) { it * 500 }
+        fun StepCursor.read(counter: Boolean) = batch(counter, 103, 51_600) { it * 500 }
         val counter = cursor.read(true)
         val detector = cursor.read(false)
         assertEquals(listOf(100L, 103L), counter.map { it.count })
@@ -185,11 +183,11 @@ class SensorSubscriptionsTest {
         val steps = mutableListOf<StepCursor>()
         for (now in listOf(0L, 40L, 100L, 480L, 481L, 60_000L)) {
             val target = now / 480L
-            val values = counter.batch(true, target, now, 0, 0) { it * 480L }
+            val values = counter.batch(true, target, now) { it * 480L }
             counts += values.map { it.count }
             counter = values.lastOrNull() ?: counter
             while (detector.count < target) {
-                val batch = detector.batch(false, target, now, 0, 0) { it * 480L }
+                val batch = detector.batch(false, target, now) { it * 480L }
                 assertTrue(batch.size in 1..32)
                 detector = batch.last()
                 steps += batch
@@ -203,9 +201,7 @@ class SensorSubscriptionsTest {
     @Test
     fun oldCrossingsRemainOrderedAndEarlierThanPause() {
         val cursor = StepCursor("a", 1, 10, 5_000)
-        val batch = cursor.batch(false, 14, 36_000, 14, 7_000) {
-            error("Settled steps must not use the resumed segment")
-        }
+        val batch = cursor.batch(false, 14, 36_000) { it * 500 }
         assertEquals(listOf(5_500L, 6_000L, 6_500L, 7_000L), batch.map { it.timeMs })
     }
 
@@ -215,18 +211,18 @@ class SensorSubscriptionsTest {
         state.refresh("a", 1, 10, 5_000, true)
         val token = requireNotNull(state.reserve())
         assertNull(state.reserve())
-        val batch = requireNotNull(state.cursor).batch(false, 12, 6_000, 0, 0) { it * 500 }
+        val batch = requireNotNull(state.cursor).batch(false, 12, 6_000) { it * 500 }
         assertTrue(state.acknowledge(token, batch.first()))
         state.refresh("a", 1, 12, 6_000, false)
         assertFalse(state.acknowledge(token, batch.last()))
-        val remaining = requireNotNull(state.cursor).batch(false, 12, 8_000, 12, 6_000) { 0 }
+        val remaining = requireNotNull(state.cursor).batch(false, 12, 8_000) { it * 500 }
         assertEquals(listOf(12L), remaining.map { it.count })
         val fresh = requireNotNull(state.reserve())
         assertFalse(state.complete(token))
         assertTrue(state.acknowledge(fresh, remaining.single()))
         assertTrue(state.complete(fresh))
         state.refresh("a", 1, 12, 70_000, true)
-        assertTrue(requireNotNull(state.cursor).batch(false, 12, 70_000, 12, 70_000) { 0 }.isEmpty())
+        assertTrue(requireNotNull(state.cursor).batch(false, 12, 70_000) { error("already delivered") }.isEmpty())
     }
 
     @Test
@@ -259,6 +255,6 @@ class SensorSubscriptionsTest {
         assertEquals(12L, restored.cursor?.count)
         assertEquals(false, restored.cursor?.initial)
         assertEquals(listOf(13L, 14L), requireNotNull(restored.cursor)
-            .batch(false, 14, 7_000, 0, 0) { it * 500 }.map { it.count })
+            .batch(false, 14, 7_000) { it * 500 }.map { it.count })
     }
 }

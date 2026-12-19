@@ -59,6 +59,108 @@ class StepEngineTest {
         }
     }
 
+    @Test fun delayedPauseAndResumeUseMonotonicInputTimesAcrossOtherPatches() {
+        val walk = start()
+        // The geocoder wins the lock after the user pressed pause at 1 s.
+        val patch = change(walk, 2_000, walk.copy(mockWifi = false))
+        assertEquals(2_000L, patch.stepAnchor!!.publishedElapsedMs)
+        val paused = StepEngine.transition(
+            patch, patch.copy(motionPhase = MotionPhase.PAUSED, startTimestamp = wall + 1_000),
+            nowMs = 3_400, wallMs = wall + 3_400, bootCount = 1, effectiveMs = 1_000,
+        )
+        assertEquals(at(walk, 1_000).total, at(paused, 11_000).total, 0.0)
+        assertEquals(2L, at(paused, 3_400).count)
+        // A concurrent wall-clock change must not make the resume late or early.
+        val resumed = StepEngine.transition(
+            paused, walk.copy(startTimestamp = wall + 11_000),
+            nowMs = 13_400, wallMs = wall + 600_000, bootCount = 1, effectiveMs = 11_000,
+        )
+        assertEquals(11_000L, resumed.stepAnchor!!.motionStartMs)
+        assertEquals(13_400L, resumed.stepAnchor.publishedElapsedMs)
+        assertEquals(8L, at(resumed, 14_000).count)
+        assertEquals(11_440L, StepEngine.timeOfStep(resumed, 3, 14_000))
+    }
+
+    @Test fun queuedInputEdgesDoNotProjectPastTheNextEdgeOrRefreshExpiredJoystick() {
+        val walk = start()
+        fun edge(old: SpoofConfig, next: SpoofConfig, ms: Long) = StepEngine.transition(
+            old, next.copy(motionSessionId = old.motionSessionId, startTimestamp = wall + ms),
+            nowMs = 20_000, wallMs = wall + 20_000, bootCount = 1, effectiveMs = ms,
+        )
+        val paused = edge(walk, walk.copy(motionPhase = MotionPhase.PAUSED), 1_000)
+        val manual = edge(paused, manual("WALKING"), 10_000)
+        assertFalse(at(manual, 20_000).moving)
+        assertEquals(8L, at(manual, 20_000).count)
+        val released = edge(manual, manual("WALKING").copy(speedMs = 0.0), 11_000)
+        assertEquals(4L, at(released, 20_000).count)
+        assertEquals(listOf(480L, 960L, 10_440L, 10_920L), released.stepAnchor!!.recentStepTimesMs)
+    }
+
+    @Test fun repeatedWallTimestampRefreshesJoystickButStepTogglesDoNot() {
+        val initial = start(manual("RUNNING"))
+        fun write(old: SpoofConfig, ms: Long, enabled: Boolean) = StepEngine.transition(
+            old, old.copy(enableStepSimulation = enabled),
+            nowMs = ms + 100, wallMs = wall, bootCount = 1, effectiveMs = ms,
+        )
+        val refresh = write(initial, 2_200, true)
+        val off = write(refresh, 2_500, false)
+        val resumed = write(off, 4_000, true)
+        assertEquals(2_200L, resumed.stepAnchor!!.motionStartMs)
+        assertTrue(at(resumed, 5_199).moving)
+        assertFalse(at(resumed, 5_200).moving)
+        assertEquals(3.7 * 125.0 / 60.0, at(resumed, 8_000).total, 1e-9)
+    }
+
+    @Test fun settledTimestampsAndDispatchCutoffSurviveMultiplePausesAndSerialization() {
+        val walk = start()
+        val paused = change(walk, 1_000, walk.copy(motionPhase = MotionPhase.PAUSED))
+        val resumed = change(paused, 11_000, walk.copy(startTimestamp = wall + 11_000))
+        val stopped = change(resumed, 12_000, paused)
+        val wire = Json.decodeFromString<SpoofConfig>(Json.encodeToString(stopped))
+        val expected = listOf(480L, 960L, 11_440L, 11_920L)
+        assertEquals(expected, wire.stepAnchor!!.recentStepTimesMs)
+        assertEquals(2L, StepEngine.countAt(wire, 8_000))
+        for ((i, ms) in expected.withIndex()) {
+            val step = i + 1L
+            assertEquals(ms, StepEngine.timeOfStep(wire, step, 14_000))
+            assertEquals(step - 1, StepEngine.countAt(wire, ms - 1))
+            assertEquals(step, StepEngine.countAt(wire, ms))
+        }
+    }
+
+    @Test fun historyIsBoundedAndOnlyTracksThisEpoch() {
+        val walk = start(route.copy(realismLevel = 3, speedFluctuationPct = 25))
+        val paused = change(walk, 600_000, walk.copy(motionPhase = MotionPhase.PAUSED))
+        val total = at(walk, 600_000).count
+        val anchor = paused.stepAnchor!!
+        assertEquals(512, anchor.recentStepTimesMs.size)
+        assertEquals(0L, StepEngine.timeOfStep(paused, total - 512, 600_000))
+        for (step in total - 511..total) {
+            val ms = StepEngine.timeOfStep(paused, step, 600_000)
+            assertEquals(step - 1L, at(walk, ms - 1).count)
+            assertEquals(step, at(walk, ms).count)
+        }
+        val disabled = change(paused, 601_000, paused.copy(enableStepSimulation = false))
+        assertTrue(disabled.stepAnchor!!.recentStepTimesMs.isEmpty())
+        assertEquals(total, StepEngine.countAt(disabled, 600_950))
+    }
+
+    @Test fun lineageSurvivesSessionSwitchRebootAndLegacyMigration() {
+        val first = start()
+        val stopped = change(first, 1_000, SpoofConfig())
+        val second = change(stopped, 5_000, route.copy(startTimestamp = wall + 5_000))
+        val reboot = StepEngine.transition(second, second, 100L, wall + 8_000, 2)
+        val lineage = first.stepAnchor!!.lineage
+        assertTrue(lineage.isNotBlank())
+        assertEquals(lineage, reboot.stepAnchor!!.lineage)
+        assertEquals(0L, at(reboot, 100).count)
+        assertTrue(reboot.stepAnchor.recentStepTimesMs.isEmpty())
+        val legacy = first.copy(stepAnchor = first.stepAnchor.copy(lineage = ""))
+        val migrated = change(legacy, 1_000, legacy)
+        assertTrue(migrated.stepAnchor!!.lineage.isNotBlank())
+        assertNotEquals(lineage, migrated.stepAnchor.lineage)
+    }
+
     @Test fun switchAndStopHaveDifferentSemantics() {
         val c = start()
         val disabled = change(c, 60_240, c.copy(enableStepSimulation = false))
@@ -86,6 +188,8 @@ class StepEngineTest {
             assertEquals(0.0, at(start(route.copy(speedMs = v)), 60_000).total, 0.0)
         for (mode in listOf("CYCLING", "DRIVING", "STILL", "UNKNOWN", "JOYSTICK")) {
             assertFalse(at(start(route.copy(simMode = mode)), 1_000).moving)
+            assertFalse(at(start(route.copy(simMode = mode, motionPreset = "WALKING")), 1_000).moving)
+            assertFalse(at(start(route.copy(simMode = "WALKING", motionPreset = mode)), 1_000).moving)
             assertFalse(at(start(manual(mode)), 1_000).moving)
         }
         for (phase in listOf(MotionPhase.PAUSED, MotionPhase.RETURNING, MotionPhase.STATIC, MotionPhase.ARRIVED))
@@ -169,6 +273,18 @@ class StepEngineTest {
             prior = next
         }
         assertTrue(frozen > 0)
+    }
+
+    @Test fun longNoisyRouteAtMinimumSpeedKeepsAccurateSettledTimes() {
+        val c = start(route.copy(speedMs = 0.14, speedFluctuationPct = 30, realismLevel = 3))
+        val paused = change(c, 3_600_000, c.copy(motionPhase = MotionPhase.PAUSED))
+        val total = at(c, 3_600_000).count
+        assertTrue(total > 512)
+        for (step in total - 511..total step 17) {
+            val ms = StepEngine.timeOfStep(paused, step, 3_600_000)
+            assertEquals(step - 1L, at(c, ms - 1).count)
+            assertEquals(step, at(c, ms).count)
+        }
     }
 
     @Test fun randomizedTransitionsAndPollingRemainMonotone() {

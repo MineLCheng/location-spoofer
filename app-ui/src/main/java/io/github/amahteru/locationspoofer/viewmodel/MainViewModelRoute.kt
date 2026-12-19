@@ -94,17 +94,9 @@ internal fun MainViewModel.setRouteSimMode(mode: SimMode) {
 }
 
 internal fun MainViewModel.setCustomSpeedMs(speed: Double) {
+    if (!speed.isFinite()) return
     mutableUiState.update { it.copy(customSpeedMs = speed.coerceIn(0.1, 100.0)) }
 }
-
-private fun MainViewModel.getEffectiveSpeedMs(): Double {
-    val state = mutableUiState.value
-    return if (state.routeSimMode == SimMode.CUSTOM) state.customSpeedMs
-    else state.routeSimMode.speedMs
-}
-
-internal fun MainViewModel.joystickMaxSpeedMs(): Float =
-    getEffectiveSpeedMs().takeIf { it > 0.0 }?.toFloat() ?: SimMode.WALKING.speedMs.toFloat()
 
 internal fun MainViewModel.confirmMapPoint(lat: Double, lng: Double, isDragging: Boolean = false) {
     if (motionController.state.value.hasRoute) return
@@ -140,7 +132,12 @@ internal fun MainViewModel.confirmMapPoint(lat: Double, lng: Double, isDragging:
                 fetched,
             )
             val updatedState = mutableUiState.value
-            if (locationRepository.activeConfig()?.motionSessionId != sessionId) return@launch
+            if (
+                locationRepository.activeConfig()?.motionSessionId != sessionId ||
+                    motionController.state.value.hasRoute ||
+                    updatedState.latitudeInput != state.latitudeInput ||
+                    updatedState.longitudeInput != state.longitudeInput
+            ) return@launch
             motionController.onStaticStarted(lat, lng)
             locationRepository.moveStatic(
                 sessionId = sessionId,
@@ -298,9 +295,11 @@ private fun MainViewModel.startSimulationWithPoints(
         )
     }
 
-    val isLoop = mutableUiState.value.routeRunMode == RouteRunMode.LOOP
-    val now = System.currentTimeMillis()
-    val speed = getEffectiveSpeedMs()
+    val route = mutableUiState.value
+    val isLoop = route.routeRunMode == RouteRunMode.LOOP
+    val mode = route.routeSimMode
+    val speed = if (mode == SimMode.CUSTOM) route.customSpeedMs else mode.speedMs
+    val preset = MotionController.SpeedPreset(mode.name, speed)
 
     viewModelScope.launch {
         applyEnvironment(
@@ -308,6 +307,7 @@ private fun MainViewModel.startSimulationWithPoints(
             startPoint.lat,
             startPoint.lng,
         )
+        val now = System.currentTimeMillis()
         val started =
             locationRepository.startSpoofing(
                 context,
@@ -315,15 +315,15 @@ private fun MainViewModel.startSimulationWithPoints(
                     SpoofConfig(
                         lat = startPoint.lat,
                         lng = startPoint.lng,
-                        simMode =
-                            if (isLoop) state.routeSimMode.name else SpoofConfig.SIM_MODE_STILL,
+                        simMode = if (isLoop) preset.name else SpoofConfig.SIM_MODE_STILL,
                         motionPhase = if (isLoop) MotionPhase.ROUTE else MotionPhase.MANUAL,
-                        motionPreset = state.routeSimMode.name,
+                        motionPreset = preset.name,
+                        motionPresetSpeedMs = preset.speedMs,
                         speedMs = if (isLoop) speed else 0.0,
                         startTimestamp = now,
                         isRouteMode = isLoop,
                         routePoints = pointsToRun.map { CoordinateUtils.LatLng(it.lat, it.lng) },
-                        stopAtDestination = state.stopAtDestination,
+                        stopAtDestination = route.stopAtDestination,
                         useRealRoute = realRoute,
                         environment = state.collectedEnvironment,
                         mockWifi = state.simulatedWifi,
@@ -338,15 +338,10 @@ private fun MainViewModel.startSimulationWithPoints(
             stopRoutePlanning(alreadyStopped = true)
             return@launch
         }
-        val preset =
-            MotionController.SpeedPreset(
-                mutableUiState.value.routeSimMode.name,
-                joystickMaxSpeedMs().toDouble(),
-            )
         motionController.onRouteStarted(
             pointsToRun,
             preset,
-            mutableUiState.value.stopAtDestination,
+            route.stopAtDestination,
             now,
             startPaused = !isLoop,
         )
@@ -358,23 +353,13 @@ private fun MainViewModel.startSimulationWithPoints(
 }
 
 internal fun MainViewModel.restoreActiveRoute(route: ActiveRoute) {
-    if (!motionController.state.value.hasRoute) {
-        val preset = MotionController.SpeedPreset(route.simMode, route.speedMs)
-        motionController.onRouteStarted(
-            route.points,
-            preset,
-            route.stopAtDestination,
-            route.startTimestamp,
-            distanceOffset = route.distanceOffset,
-        )
-    }
     val simMode = SimMode.entries.firstOrNull { it.name == route.simMode }
     mutableUiState.update {
         it.copy(
             isSpoofingActive = true,
             routePlanStage = RoutePlanStage.RUNNING,
             routePoints = route.points,
-            routeRunMode = RouteRunMode.LOOP,
+            routeRunMode = if (route.manualStart) RouteRunMode.MANUAL else RouteRunMode.LOOP,
             useRealRoute = route.useRealRoute,
             stopAtDestination = route.stopAtDestination,
             routeSimMode = simMode ?: it.routeSimMode,

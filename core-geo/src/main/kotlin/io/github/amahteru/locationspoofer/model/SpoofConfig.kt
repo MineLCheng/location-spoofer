@@ -19,6 +19,10 @@ data class StepAnchor(
     val epoch: Long,
     val motionStartMs: Long,
     val lastStepMs: Long = elapsedMs,
+    // Consecutive settled crossings ending at floor(total), oldest first.
+    val recentStepTimesMs: List<Long> = emptyList(),
+    val lineage: String = "",
+    val publishedElapsedMs: Long = elapsedMs,
 )
 
 @Serializable
@@ -52,6 +56,7 @@ data class SpoofConfig(
     val motionSessionId: String = "",
     val motionRevision: Long = 0L,
     val stepAnchor: StepAnchor? = null,
+    val motionPresetSpeedMs: Double = 0.0,
 ) {
     companion object {
         const val SIM_MODE_STILL = "STILL"

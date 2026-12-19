@@ -35,6 +35,11 @@ internal class FrameworkConfigReceiver(
     @Synchronized
     internal fun refresh() {
         if (closed) return
+        // Pick one winner before making either transport visible. In particular a
+        // stale preferences snapshot must not briefly restart a stopped session on reload.
+        var winner = applied
+        var prefsText = lastSnapshot
+        var headText = lastHead
         try {
             val prefs =
                 preferences
@@ -44,8 +49,9 @@ internal class FrameworkConfigReceiver(
                     }
             val text = prefs.getString(FrameworkConfigChannel.SNAPSHOT_KEY, null)
             if (text != null && text != lastSnapshot) {
-                deliver(FrameworkConfigSnapshot.decode(text, readFile), requireNewer = false)
-                lastSnapshot = text
+                val candidate = FrameworkConfigSnapshot.decode(text, readFile)
+                if (candidate.supersedes(winner, requireNewer = false)) winner = candidate
+                prefsText = text
             }
         } catch (error: Exception) {
             preferences?.let {
@@ -55,23 +61,24 @@ internal class FrameworkConfigReceiver(
             report(error)
         }
         try {
-            val head = readHead() ?: return
-            if (head == lastHead) return
-            deliver(
-                FrameworkConfigSnapshot.decode(head, readFile).copy(source = HEAD_SOURCE),
-                requireNewer = true,
-            )
-            lastHead = head
+            val head = readHead()
+            if (head != null && head != lastHead) {
+                val candidate = FrameworkConfigSnapshot.decode(head, readFile).copy(source = HEAD_SOURCE)
+                if (candidate.supersedes(winner, requireNewer = true)) winner = candidate
+                headText = head
+            }
         } catch (error: Exception) {
             report(error)
         }
-    }
-
-    private fun deliver(snapshot: FrameworkConfigSnapshot, requireNewer: Boolean) {
-        if (closed) return
-        if (!snapshot.supersedes(applied, requireNewer)) return
-        onConfig(snapshot)
-        applied = snapshot
+        try {
+            if (winner != null && winner !== applied) onConfig(winner)
+            applied = winner
+            lastSnapshot = prefsText
+            lastHead = headText
+        } catch (error: Exception) {
+            // Do not mark either source read if the consumer could not apply it.
+            report(error)
+        }
     }
 
     private fun report(error: Exception) {

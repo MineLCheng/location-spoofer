@@ -336,6 +336,11 @@ private fun CollapsedBubble(
 
 @Composable
 private fun Joystick(enabled: Boolean, onJoystick: (Double, Float) -> Unit) {
+    val latestJoystick by rememberUpdatedState(onJoystick)
+    DisposableEffect(Unit) {
+        // Collapsing the overlay can remove pointerInput mid-drag.
+        onDispose { latestJoystick(0.0, 0f) }
+    }
     val motionScheme = MaterialTheme.motionScheme
     val colors = MaterialTheme.colorScheme
     val baseSize = 120.dp

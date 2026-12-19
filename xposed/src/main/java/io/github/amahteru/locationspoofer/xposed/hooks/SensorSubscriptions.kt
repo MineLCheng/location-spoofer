@@ -26,14 +26,17 @@ internal class SensorSubscriptions<T : Any> {
     fun clear() = registrations.clear()
 }
 
-/** The cursor tracks what the handler actually consumed, never merely what was posted. */
+/** Advance at the invocation boundary. A callback that throws may already have counted the step. */
 internal data class StepCursor(
     val session: String,
     val epoch: Long,
     val count: Long,
     val timeMs: Long,
     val initial: Boolean = true,
+    val nanoOffset: Int = 0,
 ) {
+    val timestampNanos: Long get() = timeMs * 1_000_000L + nanoOffset
+
     /**
      * A late detector receives each crossing after it subscribed. A counter can coalesce
      * increments but must deliver its starting value first. Bound each handler turn, not
@@ -43,26 +46,21 @@ internal data class StepCursor(
         counter: Boolean,
         target: Long,
         nowMs: Long,
-        anchorCount: Long,
-        anchorMs: Long,
         timeOfStep: (Long) -> Long,
     ): List<StepCursor> = buildList {
         if (counter && initial) add(copy(initial = false))
         if (target <= count) return@buildList
         val first = if (counter) target else count + 1
         val last = if (counter) target else minOf(target, count + 32)
-        var previous = timeMs
+        var previous = timestampNanos
         for (step in first..last) {
-            val timestamp = if (step <= anchorCount) {
-                // Interpolate only across the settled interval, never through the pause after it.
-                val fraction = (step - count).toDouble() / (anchorCount - count)
-                timeMs + ((anchorMs - timeMs).coerceAtLeast(0L) * fraction).toLong()
-            } else {
-                timeOfStep(step)
-            }
-            val latest = (nowMs - (target - step)).coerceAtLeast(previous + 1)
-            previous = timestamp.coerceIn(previous + 1, latest)
-            add(copy(count = step, timeMs = previous, initial = false))
+            val timestamp = timeOfStep(step) * 1_000_000L
+            val latest = nowMs * 1_000_000L - (target - step)
+            previous = timestamp.coerceIn(previous + 1, latest.coerceAtLeast(previous + 1))
+            add(copy(
+                count = step, timeMs = previous / 1_000_000L, initial = false,
+                nanoOffset = (previous % 1_000_000L).toInt(),
+            ))
         }
     }
 }

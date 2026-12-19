@@ -32,13 +32,15 @@ class ConfigManager(
     private var lastGeocodedLng = -999.0
     private var cachedAddress = SpoofAddress()
     private var lastGeocodeFailureMs = 0L
+    // Access under writeMutex only. Preferences can already contain a later queued toggle.
+    private var stepEnabled = settingsManager.stepSimulationEnabled
 
-    suspend fun saveConfig(config: SpoofConfig): Boolean =
-        withContext(Dispatchers.IO) {
-            writeMutex.withLock {
-                writeLocked(config.copy(enableStepSimulation = settingsManager.stepSimulationEnabled))
-            }
+    suspend fun saveConfig(config: SpoofConfig): Boolean {
+        val effectiveMs = SystemClock.elapsedRealtime()
+        return motionWrites.submit {
+            writeLocked(config.copy(enableStepSimulation = stepEnabled), effectiveMs)
         }
+    }
 
     private val _writeFailures =
         MutableSharedFlow<Unit>(
@@ -57,9 +59,31 @@ class ConfigManager(
             }
         }
 
+    private fun patchMotionLocked(
+        effectiveMs: Long,
+        mutate: (SpoofConfig) -> SpoofConfig?,
+    ): Boolean {
+        val current = restoreLocked() ?: return false
+        val next = mutate(current) ?: return false
+        return writeLocked(next, effectiveMs)
+    }
+
+    internal fun enqueueMotion(effectiveMs: Long, mutate: (SpoofConfig) -> SpoofConfig?) {
+        motionWrites.enqueue { patchMotionLocked(effectiveMs, mutate) }
+    }
+
+    internal suspend fun patchMotion(effectiveMs: Long, mutate: (SpoofConfig) -> SpoofConfig?) =
+        motionWrites.submit { patchMotionLocked(effectiveMs, mutate) }
+
     fun setStepSimulationEnabled(enabled: Boolean) {
+        val effectiveMs = SystemClock.elapsedRealtime()
         settingsManager.stepSimulationEnabled = enabled
-        stepToggles.trySend(lastConfig?.motionSessionId to enabled)
+        motionWrites.enqueue {
+            val current = restoreLocked()
+            stepEnabled = enabled
+            if (current?.active != true || current.enableStepSimulation == enabled) false
+            else writeLocked(current.copy(enableStepSimulation = enabled), effectiveMs)
+        }
     }
 
     suspend fun restoreSession() {
@@ -145,7 +169,10 @@ class ConfigManager(
     private val publisher = FrameworkConfigPublisher()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val addressRequests = Channel<SpoofConfig>(Channel.CONFLATED)
-    private val stepToggles = Channel<Pair<String?, Boolean>>(Channel.UNLIMITED)
+    private val motionWrites = MotionWriteQueue(scope, writeMutex) {
+        Log.e("LocationSpoofer", "Motion config write failed", it)
+        _writeFailures.tryEmit(Unit)
+    }
     private val bootCount =
         runCatching { Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, -1) }
             .getOrDefault(-1)
@@ -156,25 +183,15 @@ class ConfigManager(
             runCatching { Json.decodeFromString<SpoofConfig>(it) }.getOrNull()
         }
     @Volatile private var publicationPending = lastConfig != null
+    @SuppressLint("UseKtx")
+    private val localStore = ConfigSnapshotStore { snapshot ->
+        transportPrefs.edit().putString("desired_config", snapshot).commit()
+    }
     private var restored = lastConfig == null
 
     fun desiredConfig(): SpoofConfig? = lastConfig
 
     init {
-        // Each edge changes the step epoch. Reading only the latest preference loses off/on pairs.
-        scope.launch {
-            for ((session, enabled) in stepToggles) {
-                writeMutex.withLock {
-                    val current = restoreLocked()?.takeIf { it.active } ?: return@withLock
-                    val value =
-                        if (session == current.motionSessionId) enabled
-                        else settingsManager.stepSimulationEnabled
-                    if (current.enableStepSimulation != value) {
-                        writeLocked(current.copy(enableStepSimulation = value))
-                    }
-                }
-            }
-        }
         // Reverse geocoding can block for seconds. Never put it on the motion write path.
         scope.launch {
             for (snapshot in addressRequests) {
@@ -197,8 +214,9 @@ class ConfigManager(
         scope.launch {
             while (isActive) {
                 delay(3_000)
-                if (publicationPending)
+                if (publicationPending || localStore.pending)
                     writeMutex.withLock {
+                        localStore.retry()
                         val service = XposedModuleStatus.mService
                         if (publicationPending && service != null)
                             restoreLocked()?.let {
@@ -215,17 +233,17 @@ class ConfigManager(
         if (restored) return current
         val anchor = current.stepAnchor
         val joystick = current.active && current.simMode == SpoofConfig.SIM_MODE_JOYSTICK
-        val enabled = settingsManager.stepSimulationEnabled
         if (
             anchor == null || anchor.bootCount != bootCount ||
-                anchor.elapsedMs > SystemClock.elapsedRealtime() ||
-                (joystick && current.speedMs != 0.0) || current.enableStepSimulation != enabled
+                anchor.lineage.isBlank() || anchor.publishedElapsedMs < anchor.elapsedMs ||
+                anchor.publishedElapsedMs > SystemClock.elapsedRealtime() ||
+                (joystick && current.speedMs != 0.0) || current.enableStepSimulation != stepEnabled
         ) {
             // No live joystick input survives an app process restart.
             return persistLocked(
                 current.copy(
                     speedMs = if (joystick) 0.0 else current.speedMs,
-                    enableStepSimulation = enabled,
+                    enableStepSimulation = stepEnabled,
                 )
             )
         }
@@ -233,8 +251,7 @@ class ConfigManager(
         return current
     }
 
-    @SuppressLint("UseKtx")
-    private fun persistLocked(requested: SpoofConfig): SpoofConfig? {
+    private fun persistLocked(requested: SpoofConfig, effectiveMs: Long? = null): SpoofConfig {
         val config =
             StepEngine.transition(
                 lastConfig,
@@ -242,13 +259,11 @@ class ConfigManager(
                 SystemClock.elapsedRealtime(),
                 System.currentTimeMillis(),
                 bootCount,
+                effectiveMs,
             )
-        if (
-            !transportPrefs.edit().putString("desired_config", Json.encodeToString(config)).commit()
-        ) {
-            _writeFailures.tryEmit(Unit)
-            return null
-        }
+        // A local write failure must not prevent publishing a pause or stop.
+        localStore.save(Json.encodeToString(config))
+        if (localStore.pending) _writeFailures.tryEmit(Unit)
         restored = true
         lastConfig = config
         publicationPending = true
@@ -256,15 +271,15 @@ class ConfigManager(
         return config
     }
 
-    private fun writeLocked(requested: SpoofConfig): Boolean {
-        val config = persistLocked(requested) ?: return false
+    private fun writeLocked(requested: SpoofConfig, effectiveMs: Long? = null): Boolean {
+        val config = persistLocked(requested, effectiveMs)
         val service = XposedModuleStatus.mService
         if (service == null) {
             Log.w("LocationSpoofer", "Framework disconnected; latest configuration queued")
             _writeFailures.tryEmit(Unit)
             return false
         }
-        return publishLocked(config, service)
+        return publishLocked(config, service) && !localStore.pending
     }
 
     private fun publishLocked(
@@ -314,5 +329,24 @@ class ConfigManager(
             if (notifyFailure) _writeFailures.tryEmit(Unit)
             false
         }
+    }
+}
+
+/** Called under the writer mutex. Retrying a snapshot must never run a transition twice. */
+internal class ConfigSnapshotStore(private val commit: (String) -> Boolean) {
+    @Volatile private var unsaved: String? = null
+    val pending get() = unsaved != null
+
+    fun save(snapshot: String) {
+        val saved = try {
+            commit(snapshot)
+        } catch (_: Exception) {
+            false
+        }
+        unsaved = if (saved) null else snapshot
+    }
+
+    fun retry() {
+        unsaved?.let(::save)
     }
 }
