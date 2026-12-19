@@ -9,6 +9,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
+import android.provider.Settings
 import io.github.amahteru.locationspoofer.model.SpoofConfig
 import io.github.amahteru.locationspoofer.utils.FrameworkConfigChannel
 import io.github.amahteru.locationspoofer.xposed.hooks.*
@@ -62,21 +63,6 @@ class LocationHooker : XposedModule() {
     override fun onHotReloading(param: XposedModuleInterface.HotReloadingParam): Boolean {
         val loader = currentClassLoader ?: return false
         if (currentPackageName.isBlank()) return false
-        param.setSavedInstanceState(
-            hashMapOf<String, Any>(
-                "host" to HotReloadHost(currentPackageName, loader).save(),
-                "callbacks" to
-                    arrayOf(
-                        capturedLocationListeners.toTypedArray(),
-                        capturedAMapListeners.toTypedArray(),
-                        capturedBaiduListeners.toTypedArray(),
-                        capturedTencentListeners.toTypedArray(),
-                        capturedFusedLocationCallbacks.toTypedArray(),
-                        bleScanTimers.keys.toTypedArray(),
-                    ),
-                "sensor" to SensorStepHooker.saveReloadState(),
-            )
-        )
         val worker =
             synchronized(pollingLock) {
                 val previous = configWorker
@@ -92,6 +78,21 @@ class LocationHooker : XposedModule() {
         }
         configReceiver?.close()
         configReceiver = null
+        param.setSavedInstanceState(
+            hashMapOf<String, Any>(
+                "host" to HotReloadHost(currentPackageName, loader).save(),
+                "callbacks" to
+                    arrayOf(
+                        capturedLocationListeners.toTypedArray(),
+                        capturedAMapListeners.toTypedArray(),
+                        capturedBaiduListeners.toTypedArray(),
+                        capturedTencentListeners.toTypedArray(),
+                        capturedFusedLocationCallbacks.toTypedArray(),
+                        bleScanTimers.keys.toTypedArray(),
+                    ),
+                "sensor" to SensorStepHooker.saveReloadState(),
+            )
+        )
         lastConfig = null
         nmeaListenerProxies.clear()
         bleScanTimers.values.forEach { it.cancel() }
@@ -114,7 +115,7 @@ class LocationHooker : XposedModule() {
                 currentPackageName = host.packageName
                 currentClassLoader = host.classLoader
                 startFrameworkConfigReceiver()
-                handleLoadPackage(host.packageName, host.classLoader)
+                handleLoadPackage(host.packageName, host.classLoader, deferWorker = true)
                 val callbacks = state?.get("callbacks") as? Array<*>
                 val lists =
                     listOf(
@@ -130,6 +131,7 @@ class LocationHooker : XposedModule() {
                     }
                 }
                 SensorStepHooker.restoreReloadState(state?.get("sensor"))
+                startConfigWorker()
                 (callbacks?.getOrNull(5) as? Array<*>)?.filterNotNull()?.forEach { callback ->
                     if (
                         hasTypeByName(
@@ -148,7 +150,6 @@ class LocationHooker : XposedModule() {
     companion object {
         internal const val VERBOSE_CELL_BUILD_LOGS = false
         private const val LOCATION_PUSH_INTERVAL_MS = 1_000L
-        private const val STEP_DISPATCH_INTERVAL_MS = 40L
 
         internal fun primitiveDefault(type: Class<*>): Any? =
             when (type) {
@@ -173,7 +174,7 @@ class LocationHooker : XposedModule() {
         }
     }
 
-    fun handleLoadPackage(pkg: String, classLoader: ClassLoader) {
+    fun handleLoadPackage(pkg: String, classLoader: ClassLoader, deferWorker: Boolean = false) {
         val processName =
             try {
                 File("/proc/self/cmdline").readText().trim('\u0000', ' ', '\n')
@@ -195,7 +196,7 @@ class LocationHooker : XposedModule() {
             currentClassLoader = classLoader
         }
 
-        startConfigWorker()
+        if (!deferWorker) startConfigWorker()
         if (isSystemProcess(pkg, processName)) return
 
         if (environmentHooksInstalled) {
@@ -221,6 +222,7 @@ class LocationHooker : XposedModule() {
             ) { chain, method ->
                 val result = chain.proceed(chain.args.toTypedArray())
                 val app = chain.thisObject as? Application
+                if (app != null) checkBoot(app)
                 val appCl = app?.classLoader
                 XposedBridge.log(
                     "[LocationSpoofer] attachBaseContext fired, appClassLoader=$appCl sameAsInitial=${appCl === classLoader}"
@@ -240,6 +242,7 @@ class LocationHooker : XposedModule() {
             ) { chain, method ->
                 val result = chain.proceed(chain.args.toTypedArray())
                 val app = chain.thisObject as? Application
+                if (app != null) checkBoot(app)
                 val appCl = app?.classLoader
                 XposedBridge.log(
                     "[LocationSpoofer] Application.onCreate fired, appClassLoader=$appCl sameAsInitial=${appCl === classLoader}"
@@ -300,6 +303,41 @@ class LocationHooker : XposedModule() {
     private var configVersion = 0L
     internal val mainHandler by lazy { runCatching { Handler(Looper.getMainLooper()) }.getOrNull() }
 
+    private var bootCount = -1
+
+    private fun checkBoot(app: Application) {
+        val boot = runCatching {
+            Settings.Global.getInt(app.contentResolver, Settings.Global.BOOT_COUNT, -1)
+        }.getOrDefault(-1)
+        if (boot >= 0) synchronized(this) {
+            bootCount = boot
+            val old = lastConfig ?: return
+            if (old.stepAnchor != null && staleBoot(old)) applyConfig(old)
+        }
+    }
+
+    private fun staleBoot(config: SpoofConfig): Boolean {
+        val anchor = config.stepAnchor ?: return false
+        return anchor.elapsedMs > SystemClock.elapsedRealtime() ||
+            (bootCount >= 0 && anchor.bootCount >= 0 && bootCount != anchor.bootCount)
+    }
+
+    @Synchronized
+    private fun applyConfig(incoming: SpoofConfig) {
+        // Do not replay a previous boot's checkpoint while waiting for the publisher.
+        val config = if (staleBoot(incoming)) incoming.copy(stepAnchor = null) else incoming
+        lastConfig = config
+        SensorStepHooker.onConfigChanged(config)
+        wakeMotionWorker()
+    }
+
+    internal fun wakeMotionWorker() {
+        configLock.withLock {
+            configVersion++
+            configChanged.signalAll()
+        }
+    }
+
     private fun startFrameworkConfigReceiver() {
         if (configReceiver != null) return
         configReceiver =
@@ -312,11 +350,7 @@ class LocationHooker : XposedModule() {
                     },
                     onConfig = { snapshot ->
                         val config = snapshot.config
-                        lastConfig = config
-                        configLock.withLock {
-                            configVersion++
-                            configChanged.signalAll()
-                        }
+                        applyConfig(config)
                         logOpenCellConfigLoaded(snapshot.source, config)
                     },
                     onError = { error ->
@@ -376,20 +410,16 @@ class LocationHooker : XposedModule() {
                                     continue
                                 }
 
-                                val cl = currentClassLoader
-                                val stepping = cl != null && SensorStepHooker.hasStepWork(config)
-                                if (stepping) SensorStepHooker.dispatchStepEvents(config, cl)
-
                                 val now = SystemClock.elapsedRealtime()
+                                val stepDelay = SensorStepHooker.dispatchStepEvents(config)
+                                if (config !== lastConfig) continue
                                 if (now >= nextLocationPushAt) {
                                     pushSpoofedLocation(config, workerThread)
                                     nextLocationPushAt = now + LOCATION_PUSH_INTERVAL_MS
                                 }
 
-                                val untilPush = nextLocationPushAt - SystemClock.elapsedRealtime()
-                                val delay =
-                                    if (stepping) minOf(STEP_DISPATCH_INTERVAL_MS, untilPush)
-                                    else untilPush
+                                val delay = minOf(stepDelay, nextLocationPushAt - now) -
+                                    (SystemClock.elapsedRealtime() - now)
                                 awaitConfigChange(seenVersion, delay.coerceAtLeast(1L))
                             } catch (_: InterruptedException) {
                                 break
@@ -400,6 +430,13 @@ class LocationHooker : XposedModule() {
                                         ": " +
                                         t.message
                                 )
+                                if (!workerThread.isInterrupted) {
+                                    try {
+                                        Thread.sleep(250L)
+                                    } catch (_: InterruptedException) {
+                                        break
+                                    }
+                                }
                             }
                         }
                     }
